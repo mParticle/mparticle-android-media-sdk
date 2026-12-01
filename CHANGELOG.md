@@ -1,3 +1,5 @@
+## [Unreleased]
+
 ## [1.7.0](https://github.com/mParticle/mparticle-android-media-sdk/compare/v1.6.0...v1.7.0) (2025-12-12)
 
 

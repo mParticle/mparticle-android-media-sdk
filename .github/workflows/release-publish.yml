@@ -1,0 +1,172 @@
+name: Release Publish
+
+# Publishes a release when VERSION changes on main: the release pull request sets VERSION,
+# gradle.properties and README.md, and CHANGELOG.md, together. Run it by hand from main to retry
+# a version whose run failed or was cancelled; an already-tagged version is never released again.
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - VERSION
+  workflow_dispatch:
+
+concurrency:
+  group: release-publish
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  check-version:
+    name: Check version
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      release: ${{ steps.version.outputs.release }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Read and check VERSION
+        id: version
+        run: |
+          set -eu
+          # The whole file, with trailing newlines dropped, in tools/promote/release.py's SEMVER form (no leading
+          # zeros). The tag is "v$VERSION", so VERSION itself carries no leading v. [[ =~ ]] matches the whole
+          # string, not each line, so a VERSION with extra lines is refused.
+          VERSION="$(cat VERSION)"
+          semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if ! [[ "$VERSION" =~ $semver ]]; then
+            echo "::error::VERSION must be X.Y.Z with no leading zeros, got '$VERSION'"
+            exit 1
+          fi
+          GRADLE_VERSION="$(sed -n 's/^version=//p' gradle.properties)"
+          if [ "$GRADLE_VERSION" != "$VERSION" ]; then
+            echo "::error::VERSION ($VERSION) and gradle.properties version ($GRADLE_VERSION) differ"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          # A version that is already tagged is not released again (for example a revert that moves VERSION back).
+          # ls-remote --exit-code exits 0 when the tag exists and 2 when it doesn't; anything else is a failed
+          # lookup, which stops the run rather than being taken for an absent tag.
+          status=0
+          git ls-remote --exit-code --tags "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/v$VERSION" > /dev/null || status=$?
+          case "$status" in
+            0)
+              echo "v$VERSION is already tagged; nothing to release."
+              echo "release=false" >> "$GITHUB_OUTPUT"
+              ;;
+            2)
+              echo "release=true" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "::error::Couldn't check whether v$VERSION is tagged (git ls-remote exited $status)"
+              exit 1
+              ;;
+          esac
+
+  unit-tests:
+    name: Unit Tests
+    needs: check-version
+    if: needs.check-version.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install JDK 17
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: "zulu"
+          java-version: "17"
+          cache: "gradle"
+
+      - name: Run unit tests
+        run: ./gradlew test
+
+  publish:
+    name: Publish to Maven Central
+    needs: [check-version, unit-tests]
+    runs-on: ubuntu-latest
+    # Requires a reviewer's approval before anything is uploaded.
+    environment: release
+    permissions:
+      contents: read
+    env:
+      sonatypeUsername: ${{ secrets.SONATYPE_NEXUS_USERNAME }}
+      sonatypePassword: ${{ secrets.SONATYPE_NEXUS_PASSWORD }}
+      mavenSigningKeyId: ${{ secrets.MAVEN_CENTRAL_SIGNING_KEY }}
+      mavenSigningKeyPassword: ${{ secrets.MAVEN_CENTRAL_SIGNING_KEY_PASSWORD }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install JDK 17
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
+        with:
+          distribution: "zulu"
+          java-version: "17"
+          cache: "gradle"
+
+      - name: Publish to the Central Portal staging repository
+        run: ./gradlew -PisRelease=true publishReleasePublicationToMavenRepository --stacktrace
+
+      # The upload is user_managed: a maintainer clicks Publish in the Central Portal to release it.
+      # https://central.sonatype.org/publish/publish-portal-ossrh-staging-api/#ensuring-deployment-visibility-in-the-central-publisher-portal
+      - name: Make the deployment visible in the Central Portal
+        run: |
+          curl -f -u "$sonatypeUsername:$sonatypePassword" -X POST \
+            "https://ossrh-staging-api.central.sonatype.com/manual/upload/defaultRepository/com.mparticle?publishing_type=user_managed" \
+            -H "Content-Type: application/json" -d '{}'
+
+  create-github-release:
+    name: Create GitHub Release
+    needs: [check-version, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          NOTES_FILE: ${{ runner.temp }}/release-notes.md
+          RELEASE_VERSION: ${{ needs.check-version.outputs.version }}
+        run: |
+          # The "## [<version>]" section of CHANGELOG.md, without its heading ([Unreleased] sits above it).
+          awk -v heading="## [$RELEASE_VERSION]" \
+            'index($0, heading) == 1 {found = 1; next} found && /^## / {exit} found' CHANGELOG.md > "$NOTES_FILE"
+          if ! grep -q '[^[:space:]]' "$NOTES_FILE"; then
+            echo "::error::CHANGELOG.md has no notes under ## [$RELEASE_VERSION]"
+            exit 1
+          fi
+
+      # A draft: the tag v<VERSION> is created only when a maintainer publishes the release, after
+      # clicking Publish in the Central Portal, so a portal deployment that never goes out leaves no
+      # tag behind and the version can be retried.
+      - name: Create draft GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.check-version.outputs.version }}
+          NOTES_FILE: ${{ runner.temp }}/release-notes.md
+        run: |
+          gh release create "v$RELEASE_VERSION" \
+            --target "$GITHUB_SHA" \
+            --title "v$RELEASE_VERSION" \
+            --notes-file "$NOTES_FILE" \
+            --draft
