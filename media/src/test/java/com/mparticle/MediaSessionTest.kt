@@ -1,5 +1,7 @@
 package com.mparticle
 
+import com.mparticle.media.MediaAdSummary
+import com.mparticle.media.MediaSegmentSummary
 import com.mparticle.media.MediaSession
 import com.mparticle.media.events.*
 import com.mparticle.testutils.RandomUtils
@@ -557,7 +559,7 @@ class MediaSessionTest  {
 
         // mediaTimeSpent should be = 2s even though the last media event logged was 1s ago
         val testTimeSpent = mediaSession.mediaTimeSpent
-        assertEquals(testTimeSpent, 2.0)
+        assertEquals(2.0, testTimeSpent, 0.5)
     }
 
     @Test
@@ -583,8 +585,8 @@ class MediaSessionTest  {
         val testTimeSpent = mediaSession.mediaTimeSpent
 
         assertNotEquals(testContentTimeSpent, testTimeSpent)
-        assertEquals(testContentTimeSpent, 1.0)
-        assertEquals(testTimeSpent, 2.0)
+        assertEquals(1.0, testContentTimeSpent, 0.5)
+        assertEquals(2.0, testTimeSpent, 0.5)
     }
 
     @Test
@@ -610,8 +612,8 @@ class MediaSessionTest  {
         val testTimeSpent = mediaSession.mediaTimeSpent
 
         assertNotEquals(testContentTimeSpent, testTimeSpent)
-        assertEquals(testContentTimeSpent, 1.0)
-        assertEquals(testTimeSpent, 2.0)
+        assertEquals(1.0, testContentTimeSpent, 0.5)
+        assertEquals(2.0, testTimeSpent, 0.5)
     }
 
     @Test
@@ -756,6 +758,203 @@ class MediaSessionTest  {
 
         val contentTime = mediaSession.mediaContentTimeSpent
         assertEquals(1.0, contentTime, 0.2)
+    }
+
+    @Test
+    fun testLogSegmentStartWithPrebuiltSegmentRecordsSummaryAndTotal() {
+        val mparticle = MockMParticle()
+        val mediaSession = MediaSession.builder(mparticle) {
+            title = "hello"
+            mediaContentId = "123"
+            duration = 1000
+        }
+
+        val prebuiltSegment = MediaSegment(
+            title = "Chapter 1",
+            index = 1,
+            duration = 60000L
+        )
+        mediaSession.logSegmentStart(prebuiltSegment)
+        mediaSession.logSegmentEnd()
+
+        assertEquals(1, mediaSession.mediaSessionSegmentTotal)
+        assertNotNull(prebuiltSegment.segmentStartTimestamp)
+        val summary = mparticle.loggedEvents
+            .filterIsInstance<MPEvent>()
+            .single { it.eventName == MediaSegmentSummary }
+        assertEquals("Chapter 1", summary.customAttributes?.get("segment_title"))
+        assertEquals("1", summary.customAttributes?.get("segment_index"))
+        assertEquals("true", summary.customAttributes?.get("segment_completed"))
+        assertEquals("false", summary.customAttributes?.get("segment_skipped"))
+
+        mediaSession.logSegmentStart(prebuiltSegment)
+        mediaSession.logSegmentSkip()
+        val replaySummary = mparticle.loggedEvents
+            .filterIsInstance<MPEvent>()
+            .filter { it.eventName == MediaSegmentSummary }
+            .last()
+        assertEquals("false", replaySummary.customAttributes?.get("segment_completed"))
+        assertEquals("true", replaySummary.customAttributes?.get("segment_skipped"))
+
+        mediaSession.logSegmentStart {
+            title = "Chapter 2"
+            index = 2
+        }
+        mediaSession.logSegmentSkip()
+        assertEquals(3, mediaSession.mediaSessionSegmentTotal)
+    }
+
+    @Test
+    fun testSubSecondElapsedTimesPreserveFractionalSeconds() {
+        val mparticle = MockMParticle()
+        val mediaSession = MediaSession.builder(mparticle) {
+            title = "hello"
+            mediaContentId = "123"
+            duration = 1000
+        }
+
+        Thread.sleep(250)
+        val subSecondSessionTime = mediaSession.mediaTimeSpent
+        assertTrue(
+            "Expected sub-second fractional mediaTimeSpent, got $subSecondSessionTime",
+            subSecondSessionTime >= 0.15 && subSecondSessionTime % 1.0 != 0.0
+        )
+
+        mediaSession.logPlay()
+        Thread.sleep(250)
+        mediaSession.logPause()
+        val afterPause = mediaSession.mediaContentTimeSpent
+        assertTrue(
+            "Expected fractional content time after pause, got $afterPause",
+            afterPause >= 0.15
+        )
+
+        mediaSession.logPlay()
+        Thread.sleep(250)
+        mediaSession.logMediaContentEnd()
+        val contentEndDelta = mediaSession.mediaContentTimeSpent - afterPause
+        assertTrue(
+            "Expected fractional content time delta on content end, got $contentEndDelta",
+            contentEndDelta >= 0.15
+        )
+
+        mediaSession.logAdStart { id = "ad-1" }
+        Thread.sleep(250)
+        mediaSession.logAdEnd()
+        val afterAdEnd = mediaSession.mediaTotalAdTimeSpent
+        assertTrue(
+            "Expected fractional ad time after ad end, got $afterAdEnd",
+            afterAdEnd >= 0.15
+        )
+
+        mediaSession.logAdStart { id = "ad-2" }
+        Thread.sleep(250)
+        mediaSession.logAdSkip()
+        val adSkipDelta = mediaSession.mediaTotalAdTimeSpent - afterAdEnd
+        assertTrue(
+            "Expected fractional ad time delta on ad skip, got $adSkipDelta",
+            adSkipDelta >= 0.15
+        )
+
+        mediaSession.logSegmentStart(MediaSegment(title = "Short", index = 0))
+        Thread.sleep(250)
+        mediaSession.logSegmentEnd()
+        val segmentSummary = mparticle.loggedEvents
+            .filterIsInstance<MPEvent>()
+            .single { it.eventName == MediaSegmentSummary }
+        val segmentTime = (segmentSummary.customAttributes?.get("media_segment_time_spent") as? String)?.toDouble()
+        assertNotNull(segmentTime)
+        assertTrue(
+            "Expected fractional segment time, got $segmentTime",
+            segmentTime!! >= 0.15
+        )
+    }
+
+    @Test
+    fun testLogAdSkipSummaryIncludesAdBreakId() {
+        val mparticle = MockMParticle()
+        val mediaSession = MediaSession.builder(mparticle) {
+            title = "hello"
+            mediaContentId = "123"
+            duration = 1000
+        }
+
+        mediaSession.logAdBreakStart {
+            id = "break-skip-1"
+            title = "Midroll"
+        }
+        mediaSession.logAdStart {
+            id = "ad-skip-1"
+            title = "Skippable Ad"
+        }
+        mediaSession.logAdSkip()
+        mediaSession.logAdBreakEnd()
+
+        val summary = mparticle.loggedEvents
+            .filterIsInstance<MPEvent>()
+            .single { it.eventName == MediaAdSummary }
+        assertEquals("break-skip-1", summary.customAttributes?.get("ad_break_id"))
+        assertEquals("true", summary.customAttributes?.get("ad_skipped"))
+        assertEquals("false", summary.customAttributes?.get("ad_completed"))
+
+        mediaSession.logAdStart {
+            id = "ad-standalone"
+        }
+        mediaSession.logAdSkip()
+        val standaloneSummary = mparticle.loggedEvents
+            .filterIsInstance<MPEvent>()
+            .filter { it.eventName == MediaAdSummary }
+            .last()
+        assertNull(standaloneSummary.customAttributes?.get("ad_break_id"))
+    }
+
+    @Test
+    fun testLogAdEndAfterAdBreakEndRetainsBreakId() {
+        val mparticle = MockMParticle()
+        val mediaSession = MediaSession.builder(mparticle) {
+            title = "hello"
+            mediaContentId = "123"
+            duration = 1000
+        }
+
+        mediaSession.logAdBreakStart {
+            id = "break-early-end"
+        }
+        mediaSession.logAdStart {
+            id = "ad-1"
+        }
+        mediaSession.logAdBreakEnd()
+        mediaSession.logAdEnd()
+
+        val summary = mparticle.loggedEvents
+            .filterIsInstance<MPEvent>()
+            .single { it.eventName == MediaAdSummary }
+        assertEquals("break-early-end", summary.customAttributes?.get("ad_break_id"))
+    }
+
+    @Test
+    fun testLogAdSkipSummaryWhenBreakIdIsNull() {
+        val mparticle = MockMParticle()
+        val mediaSession = MediaSession.builder(mparticle) {
+            title = "hello"
+            mediaContentId = "123"
+            duration = 1000
+        }
+
+        mediaSession.logAdBreakStart {
+            title = "Midroll Without Id"
+        }
+        mediaSession.logAdStart {
+            id = "ad-skip-2"
+        }
+        mediaSession.logAdSkip()
+        mediaSession.logAdBreakEnd()
+
+        val summary = mparticle.loggedEvents
+            .filterIsInstance<MPEvent>()
+            .single { it.eventName == MediaAdSummary }
+        assertNull(summary.customAttributes?.get("ad_break_id"))
+        assertEquals("true", summary.customAttributes?.get("ad_skipped"))
     }
 }
 

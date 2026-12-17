@@ -79,6 +79,7 @@ class MediaSession protected constructor(builder: Builder) {
     private var adContent: MediaAd? = null
     private var segment: MediaSegment? = null
     private var mediaAdBreak: MediaAdBreak? = null
+    private var activeAdBreak: MediaAdBreak? = null
 
     var mediaSessionStartTimestamp: Long //Timestamp created on logMediaSessionStart event
         private set
@@ -86,12 +87,12 @@ class MediaSession protected constructor(builder: Builder) {
         private set
     val mediaTimeSpent: Double
         get() { //total seconds between media session start and current timestamp
-            return ((System.currentTimeMillis() - mediaSessionStartTimestamp) / 1000).toDouble()
+            return elapsedSeconds(mediaSessionStartTimestamp)
         }
     val mediaContentTimeSpent: Double
         get() { //total seconds spent playing content
             return currentPlaybackStartTimestamp?.let {
-                this.storedPlaybackTime + (System.currentTimeMillis() - it) / 1000.0
+                this.storedPlaybackTime + elapsedSeconds(it)
             } ?: this.storedPlaybackTime
         }
     var mediaContentCompleteLimit: Int = 100
@@ -178,8 +179,8 @@ class MediaSession protected constructor(builder: Builder) {
     fun logMediaContentEnd(options: Options? = null) {
         mediaContentComplete = true
         currentPlaybackStartTimestamp?.let {
-            storedPlaybackTime += ((System.currentTimeMillis() - it) / 1000)
-            currentPlaybackStartTimestamp = null;
+            storedPlaybackTime += elapsedSeconds(it)
+            currentPlaybackStartTimestamp = null
         }
         val mediaSessionEvent = MediaEvent(this, MediaEventName.CONTENT_END, options = options)
         logEvent(mediaSessionEvent)
@@ -203,8 +204,8 @@ class MediaSession protected constructor(builder: Builder) {
      */
     fun logPause(options: Options? = null) {
         currentPlaybackStartTimestamp?.let {
-            storedPlaybackTime += ((System.currentTimeMillis() - it) / 1000)
-            currentPlaybackStartTimestamp = null;
+            storedPlaybackTime += elapsedSeconds(it)
+            currentPlaybackStartTimestamp = null
         }
         
         playbackState = PlaybackState.PAUSED_BY_USER
@@ -292,6 +293,9 @@ class MediaSession protected constructor(builder: Builder) {
             this.adBreak = adBreak
         }
         mediaAdBreak = adBreak
+        if (adContent != null && activeAdBreak == null) {
+            activeAdBreak = adBreak
+        }
         logEvent(adBreakEvent)
     }
 
@@ -300,6 +304,7 @@ class MediaSession protected constructor(builder: Builder) {
      */
     fun logAdBreakEnd(options: Options? = null) {
         resumeContentTimeIfAdBreakExclusionEnabled()
+        mediaAdBreak = null
         val adBreakEvent = MediaEvent(this, MediaEventName.AD_BREAK_END, options = options)
         logEvent(adBreakEvent)
     }
@@ -330,6 +335,7 @@ class MediaSession protected constructor(builder: Builder) {
         mediaSessionAdTotal += 1
         ad.id?.let { mediaSessionAdObjects.add(it) }
         adContent = ad
+        activeAdBreak = mediaAdBreak
         val adStartEvent = MediaEvent(this, MediaEventName.AD_START, options = options).apply {
             mediaAd = ad
         }
@@ -340,19 +346,31 @@ class MediaSession protected constructor(builder: Builder) {
      * Log a MediaEvent of type {@link MediaEventName.AD_END}
      */
     fun logAdEnd(options: Options? = null) {
-        adContent?.adStartTimestamp?.let {startTime ->
-            val endTime = System.currentTimeMillis()
-            adContent?.adEndTimestamp = endTime
-            adContent?.adCompleted = true
-            mediaTotalAdTimeSpent += ((endTime - startTime) / 1000)
+        val activeAd = adContent
+        val adBreakId = activeAdBreak?.id
+        adContent = null
+        activeAdBreak = null
+        val summarySnapshot = activeAd?.let { ad ->
+            ad.adStartTimestamp?.let { startTime ->
+                val endTime = System.currentTimeMillis()
+                ad.adEndTimestamp = endTime
+                ad.adCompleted = true
+                mediaTotalAdTimeSpent += elapsedSeconds(startTime, endTime)
+            }
+            MediaAd(
+                title = ad.title,
+                id = ad.id,
+                adStartTimestamp = ad.adStartTimestamp,
+                adEndTimestamp = ad.adEndTimestamp,
+                adSkipped = ad.adSkipped,
+                adCompleted = ad.adCompleted,
+                adBreakId = ad.adBreakId
+            )
         }
         val adEndEvent = MediaEvent(this, MediaEventName.AD_END, options = options)
-        mediaAdBreak?.let {
-            adContent?.adBreakId = it.id
-        }
         logEvent(adEndEvent)
 
-        logAdSummary(adContent)
+        logAdSummary(summarySnapshot, adBreakId)
     }
 
     fun logAdClick(options: Options? = null) {
@@ -366,16 +384,31 @@ class MediaSession protected constructor(builder: Builder) {
      * Log a MediaEvent of type {@link MediaEventName.AD_SKIP}
      */
     fun logAdSkip(options: Options? = null) {
-        adContent?.adStartTimestamp?.let {startTime ->
-            val endTime = System.currentTimeMillis()
-            adContent?.adEndTimestamp = endTime
-            adContent?.adSkipped = true
-            mediaTotalAdTimeSpent += ((endTime - startTime) / 1000)
+        val activeAd = adContent
+        val adBreakId = activeAdBreak?.id
+        adContent = null
+        activeAdBreak = null
+        val summarySnapshot = activeAd?.let { ad ->
+            ad.adStartTimestamp?.let { startTime ->
+                val endTime = System.currentTimeMillis()
+                ad.adEndTimestamp = endTime
+                ad.adSkipped = true
+                mediaTotalAdTimeSpent += elapsedSeconds(startTime, endTime)
+            }
+            MediaAd(
+                title = ad.title,
+                id = ad.id,
+                adStartTimestamp = ad.adStartTimestamp,
+                adEndTimestamp = ad.adEndTimestamp,
+                adSkipped = ad.adSkipped,
+                adCompleted = ad.adCompleted,
+                adBreakId = ad.adBreakId
+            )
         }
         val adSkipEvent = MediaEvent(this, MediaEventName.AD_SKIP, options = options)
         logEvent(adSkipEvent)
 
-        logAdSummary(adContent)
+        logAdSummary(summarySnapshot, adBreakId)
     }
 
     /**
@@ -389,20 +422,23 @@ class MediaSession protected constructor(builder: Builder) {
     }
 
     fun logSegmentStart(options: Options? = null, builder: MediaSegment.() -> Unit) {
-        mediaSessionSegmentTotal += 1
         val mediaSegment = MediaSegment()
         mediaSegment.builder()
-        segment = mediaSegment
-        segment?.segmentStartTimestamp = System.currentTimeMillis()
         logSegmentStart(mediaSegment, options)
     }
 
     /**
      * Log a MediaEvent of type {@link MediaEventName.SEGMENT_START}
      *
-     * @param ad the {@link MediaSegment} instance
+     * @param segment the {@link MediaSegment} instance
      */
     fun logSegmentStart(segment: MediaSegment, options: Options? = null) {
+        segment.segmentStartTimestamp = System.currentTimeMillis()
+        segment.segmentEndTimestamp = null
+        segment.segmentSkipped = false
+        segment.segmentCompleted = false
+        mediaSessionSegmentTotal += 1
+        this.segment = segment
         val segmentStartEvent = MediaEvent(this, MediaEventName.SEGMENT_START, options = options).apply {
             this.segment = segment
         }
@@ -413,24 +449,50 @@ class MediaSession protected constructor(builder: Builder) {
      * Log a MediaEvent of type {@link MediaEventName.SEGMENT_SKIP}
      */
     fun logSegmentSkip(options: Options? = null) {
-        segment?.segmentEndTimestamp = System.currentTimeMillis()
-        segment?.segmentSkipped = true
+        val activeSegment = segment
+        segment = null
+        val summarySnapshot = activeSegment?.let { seg ->
+            seg.segmentEndTimestamp = System.currentTimeMillis()
+            seg.segmentSkipped = true
+            MediaSegment(
+                title = seg.title,
+                index = seg.index,
+                duration = seg.duration,
+                segmentStartTimestamp = seg.segmentStartTimestamp,
+                segmentEndTimestamp = seg.segmentEndTimestamp,
+                segmentSkipped = seg.segmentSkipped,
+                segmentCompleted = seg.segmentCompleted
+            )
+        }
         val segmentSkipEvent = MediaEvent(this, MediaEventName.SEGMENT_SKIP, options = options)
         logEvent(segmentSkipEvent)
 
-        logSegmentSummary(segment)
+        logSegmentSummary(summarySnapshot)
     }
 
     /**
      * Log a MediaEvent of type {@link MediaEventName.SEGMENT_END}
      */
     fun logSegmentEnd(options: Options? = null) {
-        segment?.segmentEndTimestamp = System.currentTimeMillis()
-        segment?.segmentCompleted = true
+        val activeSegment = segment
+        segment = null
+        val summarySnapshot = activeSegment?.let { seg ->
+            seg.segmentEndTimestamp = System.currentTimeMillis()
+            seg.segmentCompleted = true
+            MediaSegment(
+                title = seg.title,
+                index = seg.index,
+                duration = seg.duration,
+                segmentStartTimestamp = seg.segmentStartTimestamp,
+                segmentEndTimestamp = seg.segmentEndTimestamp,
+                segmentSkipped = seg.segmentSkipped,
+                segmentCompleted = seg.segmentCompleted
+            )
+        }
         val segmentEndEvent = MediaEvent(this, MediaEventName.SEGMENT_END, options = options)
         logEvent(segmentEndEvent)
 
-        logSegmentSummary(segment)
+        logSegmentSummary(summarySnapshot)
     }
 
     /**
@@ -545,37 +607,39 @@ class MediaSession protected constructor(builder: Builder) {
         }
     }
 
+    private fun elapsedSeconds(
+        startTimestamp: Long,
+        endTimestamp: Long = System.currentTimeMillis()
+    ): Double = maxOf(0L, endTimestamp - startTimestamp) / 1000.0
+
     private fun logSegmentSummary(summary: MediaSegment?) {
-        segment?.segmentStartTimestamp?.let { segmentStartTimestamp ->
-            summary?.let { segmentSummary ->
-                var segmentEndTimestamp = segment?.segmentEndTimestamp
-                if (segmentEndTimestamp == null) {
-                    segmentEndTimestamp = System.currentTimeMillis()
-                    segmentSummary.segmentEndTimestamp = segmentEndTimestamp
-                }
-
-                var customAttributes: MutableMap<String, String> = mutableMapOf()
-                sessionId?.let {
-                    customAttributes[mediaSessionIdKey] = it
-                }
-                customAttributes[contentIdKey] = mediaContentId
-                customAttributes[segmentIndexKey] = segmentSummary.index.toString()
-                segmentSummary.title?.let {
-                    customAttributes[segmentTitleKey] = it
-                }
-                customAttributes[segmentStartTimestampKey] =
-                    segmentSummary.segmentStartTimestamp.toString()
-                customAttributes[segmentEndTimestampKey] =
-                    segmentSummary.segmentEndTimestamp.toString()
-                customAttributes[segmentTimeSpentKey] =
-                    (((segmentEndTimestamp - segmentStartTimestamp) / 1000).toDouble()).toString()
-                customAttributes[segmentSkippedKey] = segmentSummary.segmentSkipped.toString()
-                customAttributes[segmentCompletedKey] = segmentSummary.segmentCompleted.toString()
-
-                var summaryEvent = buildMPEvent(MediaSegmentSummary, customAttributes)
-                mparticleInstance?.logEvent(summaryEvent)
+        summary?.segmentStartTimestamp?.let { segmentStartTimestamp ->
+            var segmentEndTimestamp = summary.segmentEndTimestamp
+            if (segmentEndTimestamp == null) {
+                segmentEndTimestamp = System.currentTimeMillis()
+                summary.segmentEndTimestamp = segmentEndTimestamp
             }
-            segment = null
+
+            var customAttributes: MutableMap<String, String> = mutableMapOf()
+            sessionId?.let {
+                customAttributes[mediaSessionIdKey] = it
+            }
+            customAttributes[contentIdKey] = mediaContentId
+            customAttributes[segmentIndexKey] = summary.index.toString()
+            summary.title?.let {
+                customAttributes[segmentTitleKey] = it
+            }
+            customAttributes[segmentStartTimestampKey] =
+                summary.segmentStartTimestamp.toString()
+            customAttributes[segmentEndTimestampKey] =
+                summary.segmentEndTimestamp.toString()
+            customAttributes[segmentTimeSpentKey] =
+                elapsedSeconds(segmentStartTimestamp, segmentEndTimestamp).toString()
+            customAttributes[segmentSkippedKey] = summary.segmentSkipped.toString()
+            customAttributes[segmentCompletedKey] = summary.segmentCompleted.toString()
+
+            var summaryEvent = buildMPEvent(MediaSegmentSummary, customAttributes)
+            mparticleInstance?.logEvent(summaryEvent)
         }
     }
 
@@ -583,7 +647,7 @@ class MediaSession protected constructor(builder: Builder) {
         if (!excludeAdBreaksFromContentTime || playbackState != PlaybackState.PLAYING) return
 
         currentPlaybackStartTimestamp?.let {
-            storedPlaybackTime += (System.currentTimeMillis() - it) / 1000.0
+            storedPlaybackTime += elapsedSeconds(it)
             currentPlaybackStartTimestamp = null
             playbackState = PlaybackState.PAUSED_BY_AD_BREAK
         }
@@ -596,13 +660,13 @@ class MediaSession protected constructor(builder: Builder) {
         playbackState = PlaybackState.PLAYING
     }
 
-    private fun logAdSummary(content: MediaAd?) {
+    private fun logAdSummary(content: MediaAd?, adBreakId: String? = null) {
         content?.let { ad ->
             ad.adStartTimestamp?.let { startTime ->
                 val endTime = ad.adEndTimestamp ?: System.currentTimeMillis()
                 if (ad.adEndTimestamp == null) {
                     ad.adEndTimestamp = endTime
-                    mediaTotalAdTimeSpent += ((endTime - startTime) / 1000).toDouble()
+                    mediaTotalAdTimeSpent += elapsedSeconds(startTime, endTime)
                 }
             }
 
@@ -622,7 +686,7 @@ class MediaSession protected constructor(builder: Builder) {
             ad.title?.let {
                 customAttributes[adContentTitleKey] = it
             }
-            ad.adBreakId?.let {
+            (ad.adBreakId ?: adBreakId)?.let {
                 customAttributes[adBreakIdKey] = it
             }
             customAttributes[adContentSkippedKey] = ad.adSkipped.toString()
@@ -630,8 +694,6 @@ class MediaSession protected constructor(builder: Builder) {
 
             var summaryEvent = buildMPEvent(MediaAdSummary, customAttributes)
             mparticleInstance?.logEvent(summaryEvent)
-
-            adContent = null
         }
     }
 
