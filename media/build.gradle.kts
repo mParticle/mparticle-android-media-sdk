@@ -10,6 +10,7 @@ apply(from= "../.scripts/maven.gradle")
 android {
     namespace = "com.mparticle.media"
     compileSdk = 33
+    buildToolsVersion = "33.0.1"
     defaultConfig {
         minSdk = 16
         targetSdk = 33
